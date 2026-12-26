@@ -1,133 +1,97 @@
-# Mini-Drive — Distributed File Storage System
+# Mini-Drive
 
-A backend file storage system inspired by Google Drive, built with **Java 17**, **Spring Boot 3**, **Spring Data JPA**, **MySQL**, and **Maven**. Implements fixed-size file chunking (5 MB), SHA-256 deduplication, constant-memory streaming reassembly, and a web UI served at `http://localhost:8080/`.
+## 1. Problem Statement
 
----
+Mini-Drive is a backend file storage system and web UI that stores files in local disk chunks, tracks metadata in MySQL, and supports upload, deduplication, listing, download, and deletion over a REST API.
 
-## Project Roadmap & Current Status
+## 2. Architecture
 
-| Phase | Scope | Status |
-| :--- | :--- | :--- |
-| **Phase 1** | Maven Setup, MySQL Config, SQL Schema (`file_metadata`, `file_chunks`), JPA Entities | **Completed** |
-| **Phase 2** | Repositories, `FileService` + `FilePersistenceService` (SHA-256 deduplication + 5 MB chunking), `FileController` (`POST /api/files/upload`), `@RestControllerAdvice` | **Completed** |
-| **Phase 3** | `GET /api/files/download/{fileId}` (`StreamingResponseBody` 8 KB reassembly), `ResourceNotFoundException` (`404`), Interview Prep & Resume Bullets | **Completed** |
-| **Web UI & Tests** | `src/main/resources/static/index.html`, `GET /api/files`, `DELETE /api/files/{fileId}`, `.gitignore`, 18 JUnit 5 + MockMvc tests | **Completed** |
+```text
+Browser / REST client
+        |
+        v
+FileController --> FileService
+                       |
+                       +--> stream SHA-256, deduplicate, split into 5 MB chunks
+                       |                           |
+                       |                           v
+                       |                    Chunk files on disk
+                       |                    ./storage/chunks
+                       |
+                       +--> FilePersistenceService (@Transactional)
+                                      |
+                                      v
+                            MySQL metadata and chunk rows
+                             file_metadata + file_chunks
 
-> **AI Handoff Note:** All 3 core phases, the Web UI, and automated tests are complete. If extending this project further (see "Potential Next Extensions" below), update this `README.md` after every change.
-
----
-
-## Tech Stack & Environment
-
-- **Language:** Java 17
-- **Framework:** Spring Boot `3.3.5` (`spring-boot-starter-web`, `spring-boot-starter-data-jpa`, `spring-boot-starter-test`)
-- **Database:** MySQL 8+ (`com.mysql:mysql-connector-j`)
-- **Build Tool:** Maven
-- **Utilities:** Lombok (configured in `maven-compiler-plugin` `annotationProcessorPaths`)
-
----
-
-## Completed Architecture & File Map
-
-### Phase 1 — Setup, Schema & Entities
-- `pom.xml` — Spring Boot `3.3.5`, Java `17`, Web, JPA, MySQL connector, Lombok, Test.
-- `src/main/resources/application.properties` — MySQL connection (`mini_drive`), `spring.sql.init.mode=always`, `spring.jpa.hibernate.ddl-auto=validate`, `spring.jpa.open-in-view=false`, 200 MB multipart limits, `minidrive.storage.chunk-dir=./storage/chunks`.
-- `src/main/resources/schema.sql` — `file_metadata` (unique `sha256_hash` `CHAR(64)`) and `file_chunks` (FK `file_id` with `ON DELETE CASCADE`, unique `(file_id, chunk_number)`, indexed `chunk_hash`).
-- `src/main/java/com/minidrive/MiniDriveApplication.java` — Spring Boot entry point.
-- `src/main/java/com/minidrive/entity/FileMetadata.java` & `FileChunk.java` — JPA entities with bidirectional mapping (`@OrderBy("chunkNumber ASC")`).
-
-### Phase 2 — Repositories, Upload & Chunking API
-- `src/main/java/com/minidrive/repository/FileMetadataRepository.java` — `findBySha256Hash(String)`, `existsBySha256Hash(String)`, `findAllSummariesOrderByCreatedAtDesc()`.
-- `src/main/java/com/minidrive/repository/FileChunkRepository.java` — `findByFileMetadataIdOrderByChunkNumberAsc(Long fileId)`.
-- `src/main/java/com/minidrive/dto/FileUploadResponse.java` & `ApiErrorResponse.java` — Java 17 `record` DTOs.
-- `src/main/java/com/minidrive/exception/DuplicateFileException.java`, `FileStorageException.java`, `GlobalExceptionHandler.java`.
-- `src/main/java/com/minidrive/service/FilePersistenceService.java` — `@Transactional(rollbackFor = Exception.class)` persistence boundary for `saveFileWithChunks` and `deleteFileById`.
-- `src/main/java/com/minidrive/service/FileService.java` — streaming `DigestInputStream` SHA-256 check, 5 MB chunking with 8 KB buffer, per-chunk SHA-256 hashing, and rollback disk cleanup.
-- `src/main/java/com/minidrive/controller/FileController.java` — `POST /api/files/upload`.
-
-### Phase 3 — Download & Streaming Reassembly API
-- `src/main/java/com/minidrive/exception/ResourceNotFoundException.java` — thrown when `fileId` is absent; mapped to `404 Not Found` in `GlobalExceptionHandler`.
-- `src/main/java/com/minidrive/dto/FileDownloadPayload.java` — Java 17 `record` carrying `fileName`, `contentType`, `totalSize`, and `StreamingResponseBody`.
-- `src/main/java/com/minidrive/service/FileService.java#downloadFile(Long)` — loads metadata and ordered chunks (`chunk_number ASC`), verifies every chunk file exists and is readable on disk *before* committing HTTP headers, and returns a `StreamingResponseBody` reading each chunk with a fixed 8 KB buffer (`O(1)` memory).
-- `src/main/java/com/minidrive/controller/FileController.java#downloadFile(Long)` — `GET /api/files/download/{fileId}` setting `Content-Type`, UTF-8 `Content-Disposition` attachment header, and `Content-Length`.
-
-### Web UI & File Management APIs
-- `src/main/resources/static/index.html` — single-page frontend served at `http://localhost:8080/` with drag-and-drop upload progress, `409` deduplication banner, SHA-256 copy, search filter, one-click download, and delete.
-- `src/main/java/com/minidrive/dto/FileSummaryResponse.java` — Java 17 `record` projected by `FileMetadataRepository.findAllSummariesOrderByCreatedAtDesc()` (single query with `SIZE(f.chunks)`, avoiding `N+1` and `LazyInitializationException`).
-- `GET /api/files` & `DELETE /api/files/{fileId}` in `FileController` / `FileService` — lists stored files and deletes DB metadata first (`FilePersistenceService.deleteFileById`) followed by chunk files and empty upload directories on disk.
-
-### Repository Hygiene & Automated Tests
-- `.gitignore` — excludes `target/`, `storage/`, `downloaded-*`, `*.bin`, and IDE/OS files.
-- `src/test/java/com/minidrive/service/FileServiceTest.java` — 11 JUnit 5 + Mockito unit tests covering 5 MB multi-chunk splitting, exact 5 MB boundaries, duplicate SHA-256 rejection, rollback disk cleanup on DB failure, concurrent duplicate race handling, ordered reassembly, `404` missing file, missing disk chunk detection, listing, and deletion + disk cleanup.
-- `src/test/java/com/minidrive/controller/FileControllerTest.java` — 7 `@WebMvcTest` + `MockMvc` tests covering `201 Created`, `409 Conflict`, async `StreamingResponseBody` download headers/bytes, `404 Not Found`, `GET /api/files`, and `DELETE /api/files/{fileId}`.
-
-### Key Architectural Decisions & Invariants (Do Not Break)
-- **No `@Data` on JPA Entities:** `FileMetadata` and `FileChunk` use `@Getter`/`@Setter`/`@ToString` with `@ToString.Exclude` on associations.
-- **Schema Validation:** `spring.jpa.hibernate.ddl-auto=validate` requires `schema.sql` and JPA entities to stay in sync.
-- **Separate Transactional Boundary:** Keep disk I/O in `FileService` outside the DB transaction and DB writes in `FilePersistenceService` (`@Transactional`) to avoid holding HikariCP connections during slow disk writes and to catch commit-time exceptions for disk cleanup.
-- **Constant-Memory Streaming (`O(1)`):** Both upload hashing/chunking and download reassembly stream with an 8 KB `byte[]` buffer. Never call `MultipartFile.getBytes()` or `Files.readAllBytes()` on whole files/chunks.
-- **DB Connection Release Before Download Streaming:** `FileService.downloadFile` finishes its DB queries (`findById`, `findByFileMetadataIdOrderByChunkNumberAsc`) before `StreamingResponseBody` executes, so HikariCP connections are returned immediately before slow client downloads start.
-
----
-
-## Running Locally (Windows PowerShell)
-
-```powershell
-$env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.21.10002-hotspot"
-$env:DB_PASSWORD = "<your-mysql-password>"
-& "C:\Users\kotas\AppData\Local\apache-maven-3.9.16\bin\mvn.cmd" spring-boot:run
+Download: MySQL rows -> FileService validates ordered chunk paths -> disk chunk files
+          -> StreamingResponseBody -> FileController -> client
 ```
 
-Server starts on `http://localhost:8080` (open in your browser for the Web UI) and connects to `MySQL84` on `localhost:3306` (`mini_drive` database auto-created and schema validated).
+`FileService` does streaming, hashing, and disk I/O. `FilePersistenceService` owns database persistence: `saveFileWithChunks` and `deleteFileById` use `@Transactional(rollbackFor = Exception.class)` and `saveAndFlush`/`flush`, keeping disk work outside the DB transaction and exposing commit-time failures for cleanup.
 
-### Running Automated Tests
-```powershell
-$env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.21.10002-hotspot"
-& "C:\Users\kotas\AppData\Local\apache-maven-3.9.16\bin\mvn.cmd" test
-```
+The schema is initialized from `src/main/resources/schema.sql`. `file_metadata` has a unique `sha256_hash CHAR(64)`. `file_chunks` has a foreign key to metadata with `ON DELETE CASCADE`, a unique `(file_id, chunk_number)`, and an index on `chunk_hash`. `FileMetadata` and `FileChunk` have a bidirectional mapping ordered by `chunkNumber ASC`.
 
----
+## 3. Key API Endpoints and Web UI
 
-## API Reference
+- `POST /api/files/upload` accepts `multipart/form-data` field `file`; returns `201 Created` with `FileUploadResponse`, or `409 Conflict` with `ApiErrorResponse` (`File already exists (Deduplicated)`).
+- `GET /api/files/download/{fileId}` returns a binary stream with `Content-Type`, UTF-8 `Content-Disposition` attachment, and `Content-Length`; unknown IDs return `404 Not Found`, and missing disk chunks return `500 Internal Server Error`.
+- `GET /api/files` returns `List<FileSummaryResponse>` ordered newest-first. `FileMetadataRepository.findAllSummariesOrderByCreatedAtDesc()` projects summaries using `SIZE(f.chunks)` in a single query to avoid N+1 queries and `LazyInitializationException`.
+- `DELETE /api/files/{fileId}` returns `204 No Content` after deleting metadata, chunk rows, disk chunk files, and empty upload directories; unknown IDs return `404 Not Found`.
+- Static single-page UI at `http://localhost:8080/` (`src/main/resources/static/index.html`) provides drag-and-drop upload progress, a `409` deduplication banner, SHA-256 copy, search filter, one-click download, and delete.
 
-### 1. Upload File
-- **Endpoint:** `POST /api/files/upload`
-- **Content-Type:** `multipart/form-data` (form field: `file`)
-- **Responses:**
-  - `201 Created`: `FileUploadResponse` JSON
-  - `409 Conflict`: `ApiErrorResponse` JSON (`"File already exists (Deduplicated)"`)
+Example API calls:
 
 ```bash
 curl -i -X POST http://localhost:8080/api/files/upload \
   -F "file=@/path/to/sample.bin"
-```
 
-### 2. Download & Reassemble File
-- **Endpoint:** `GET /api/files/download/{fileId}`
-- **Responses:**
-  - `200 OK`: Binary file stream with `Content-Type`, `Content-Disposition`, and `Content-Length`
-  - `404 Not Found`: `ApiErrorResponse` JSON if `fileId` does not exist
-  - `500 Internal Server Error`: `ApiErrorResponse` JSON if a chunk file is missing on disk
-
-```bash
 curl -o downloaded-sample.bin http://localhost:8080/api/files/download/1
 sha256sum /path/to/sample.bin downloaded-sample.bin
 ```
 
-### 3. List Stored Files
-- **Endpoint:** `GET /api/files`
-- **Responses:** `200 OK` (`List<FileSummaryResponse>` JSON ordered newest-first)
+## 4. Guarantees & Engineering Decisions
 
-### 4. Delete File & Disk Chunks
-- **Endpoint:** `DELETE /api/files/{fileId}`
-- **Responses:**
-  - `204 No Content` on successful deletion of DB records and disk chunks
-  - `404 Not Found` if `fileId` does not exist
+- Multipart requests and individual uploads are limited to `200MB`. Files are split into `5 MB` chunks, including a final partial chunk when needed. Upload hashing and chunk splitting use an `8 KB` buffer; each chunk has its own SHA-256 hash.
+- Whole-file SHA-256 is streamed before writing chunk files. A matching `file_metadata.sha256_hash` is rejected with HTTP `409` before disk writes. The unique DB constraint covers concurrent duplicate races; a losing upload cleans up its written chunks.
+- Downloads use `StreamingResponseBody` and an `8 KB` buffer for ordered chunk reassembly, giving `O(1)` application memory with respect to file size. Whole files and chunks are not loaded with `MultipartFile.getBytes()` or `Files.readAllBytes()`.
+- Disk I/O is separate from the `@Transactional` DB persistence boundary. This avoids holding HikariCP connections during slow disk writes and allows cleanup after transaction or commit failures.
+- Download metadata and ordered chunk rows are loaded before `StreamingResponseBody` runs, returning HikariCP connections before client streaming. Every chunk path is checked for existence and readability before HTTP headers are committed.
+- Delete removes DB metadata first, then chunk files and empty upload directories. Database cascade also removes related chunk rows. Entities do not use Lombok `@Data`; associations are excluded from `@ToString`.
+- `spring.jpa.hibernate.ddl-auto=validate` checks that schema and entities agree; `spring.sql.init.mode=always` initializes `schema.sql`. `spring.jpa.open-in-view=false` is configured.
+- Chunk-level deduplication is not implemented. The `chunk_hash` index exists for a possible block-level deduplication design with reference counting.
 
----
+## 5. Verified Tests & Build
 
-## Potential Next Extensions (Optional Roadmap)
-1. **Block-Level Deduplication:** Reuse existing `file_chunks` rows by `chunk_hash` (`idx_file_chunks_hash` is already indexed) with reference counting before deleting chunks.
-2. **Orphan Chunk Garbage Collector:** Add a `@Scheduled` background job to delete files under `minidrive.storage.chunk-dir` older than a grace period that do not exist in `file_chunks.chunk_path`.
-3. **Chunk Integrity Verification on Download:** Re-hash streamed chunks on download or support HTTP `Range` requests (`206 Partial Content`) using `chunk_number` byte offsets.
-4. **MySQL Integration Tests:** Add Testcontainers (MySQL) tests covering full JPA + `schema.sql` constraints end-to-end.
+There are exactly **18 `@Test` methods** in source: 11 JUnit 5 + Mockito service tests in `FileServiceTest`, and 7 `@WebMvcTest` + MockMvc controller tests in `FileControllerTest`. Service coverage includes 5 MB multi-chunk splitting, exact 5 MB boundaries without an empty trailing chunk, duplicate SHA-256 rejection, disk cleanup on DB failure, concurrent duplicate race cleanup, ordered reassembly matching original bytes, missing file (`404`), missing disk chunk detection, listing, and deletion cleanup. Controller coverage includes `201 Created`, `409 Conflict`, async `StreamingResponseBody` headers and bytes, `404 Not Found`, `GET /api/files`, and `DELETE /api/files/{fileId}`.
+
+Requirements: Java 17, Maven, and MySQL 8+ on `localhost:3306`. The JDBC URL targets `mini_drive` as user `root`, with password from `DB_PASSWORD` (default `root`) and `createDatabaseIfNotExist=true`. Spring SQL initialization creates the `file_metadata` and `file_chunks` tables from `src/main/resources/schema.sql`; Hibernate validates them. No separate schema command is required if the configured MySQL user can create the database. The multipart file-size threshold is `2MB`.
+
+Run the verified test suite:
+
+```powershell
+mvn clean test
+```
+
+Start the application:
+
+```powershell
+$env:DB_PASSWORD = "<your-mysql-password>"
+mvn spring-boot:run
+```
+
+The server listens on `http://localhost:8080`; local chunk storage defaults to `./storage/chunks`.
+
+## 6. Tech Stack
+
+- Java 17
+- Spring Boot 3.3.5, Spring Web, Spring Data JPA, Hibernate
+- MySQL 8+ and MySQL Connector/J
+- Maven
+- Lombok (Maven compiler annotation processor)
+- JUnit 5, Mockito, Spring Boot Test, `@WebMvcTest`, MockMvc
+- Static HTML, CSS, and JavaScript frontend
+
+`pom.xml` uses Spring Boot starters for Web, Data JPA, and Test; the MySQL driver is runtime-scoped and Lombok is optional. `.gitignore` excludes `target/`, `storage/`, `downloaded-*`, `*.bin`, and IDE/OS files. The current test suite does not include MySQL integration tests.
+
+Previously identified optional extensions are block-level deduplication with reference counting, an orphan chunk garbage collector for unreferenced files under `minidrive.storage.chunk-dir`, download-time chunk integrity verification or HTTP Range (`206 Partial Content`) support, and MySQL integration tests with Testcontainers.
